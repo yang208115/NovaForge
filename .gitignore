@@ -1,0 +1,68 @@
+# Python 虚拟环境
+venv/
+.venv/
+env/
+.env/
+ENV/
+.ENV/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+pip-wheel-metadata/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# pytest 相关
+.pytest_cache/
+.coverage
+htmlcov/
+.coverage.*
+
+# IDE 配置
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+*.sublime-project
+*.sublime-workspace
+
+# 环境配置（包含敏感信息）
+.env
+.env.local
+.env.*.local
+
+# mypy 类型检查缓存
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# ruff 缓存
+.ruff_cache/
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# 项目特定
+debug.log
+*.log
