@@ -52,7 +52,7 @@ class Blackboard:
     """
 
     topic: str = ""
-    doc_type: str = "商业计划书"
+    doc_type: str = ""
     history: list[Message] = field(default_factory=list)
     current_draft: str = ""
     round_count: int = 0

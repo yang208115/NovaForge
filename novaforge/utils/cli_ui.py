@@ -36,14 +36,22 @@ BANNER_TEXT = r"""
                                       |___/
 """
 
-DOC_TYPES = ["商业计划书", "技术方案", "市场分析报告", "产品需求文档"]
-
 
 class CliUI:
-    """终端 UI 控制器，封装所有与用户的交互逻辑。"""
+    """终端 UI 控制器，封装所有与用户的交互逻辑。
 
-    def __init__(self, console: Console | None = None) -> None:
+    Attributes:
+        console: Rich Console 实例。
+        doc_types: 可用的文档类型名称列表（由外部注入）。
+    """
+
+    def __init__(
+        self,
+        console: Console | None = None,
+        doc_types: list[str] | None = None,
+    ) -> None:
         self.console = console or Console()
+        self.doc_types = doc_types or []
 
     def show_banner(self) -> None:
         """显示启动横幅。"""
@@ -75,17 +83,17 @@ class CliUI:
 
         # 收集文档类型
         self.console.print()
-        for i, dt in enumerate(DOC_TYPES, 1):
+        for i, dt in enumerate(self.doc_types, 1):
             self.console.print(f"  [cyan]{i}.[/] {dt}")
         self.console.print()
 
         choice = IntPrompt.ask(
             "[bold yellow]选择文档类型（输入编号）[/]",
-            choices=[str(i) for i in range(1, len(DOC_TYPES) + 1)],
+            choices=[str(i) for i in range(1, len(self.doc_types) + 1)],
             default="1",
             console=self.console,
         )
-        doc_type = DOC_TYPES[choice - 1]
+        doc_type = self.doc_types[choice - 1]
 
         # 收集辩论轮次
         self.console.print()

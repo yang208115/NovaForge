@@ -35,6 +35,9 @@ dev = [
     "mypy>=1.0.0",
 ]
 
+[tool.setuptools.package-data]
+novaforge = ["workflows/*.json"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"

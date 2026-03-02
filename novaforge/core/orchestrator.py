@@ -1,7 +1,10 @@
 """Orchestrator 编排器模块。
 
 基于有限状态机驱动多智能体辩论工作流：
-INIT → DRAFTING → CRITIQUE ⇄ REVISE (×N轮) → SYNTHESIS → DONE
+DRAFTING → CRITIQUE ⇄ REVISE (×N轮) → SYNTHESIS → DONE
+
+用户交互（INIT）已移至 run.py 入口，编排器从 DRAFTING 状态开始。
+阶段指令由 WorkflowDefinition 提供，编排器本身不包含硬编码提示词。
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ if TYPE_CHECKING:
     from openai import OpenAI
 
     from novaforge.core.blackboard import Blackboard
+    from novaforge.core.workflow import WorkflowDefinition
     from novaforge.roles.prompts import AgentConfig
     from novaforge.utils.cli_ui import CliUI
 
@@ -23,7 +27,6 @@ if TYPE_CHECKING:
 class WorkflowState(Enum):
     """工作流状态枚举。"""
 
-    INIT = auto()
     DRAFTING = auto()
     CRITIQUE = auto()
     REVISE = auto()
@@ -37,6 +40,7 @@ class Orchestrator:
     Attributes:
         blackboard: 共享黑板。
         ui: CLI 界面控制器。
+        workflow: 工作流定义（提供各阶段指令模板）。
         agents: 角色 → BaseAgent 实例的映射。
         state: 当前工作流状态。
     """
@@ -47,10 +51,12 @@ class Orchestrator:
         agent_configs: dict[Role, AgentConfig],
         blackboard: Blackboard,
         ui: CliUI,
+        workflow: WorkflowDefinition,
     ) -> None:
         self.blackboard = blackboard
         self.ui = ui
-        self.state = WorkflowState.INIT
+        self.workflow = workflow
+        self.state = WorkflowState.DRAFTING
 
         # 根据配置创建三个 Agent 实例
         self.agents: dict[Role, BaseAgent] = {}
@@ -61,8 +67,6 @@ class Orchestrator:
         """运行状态机主循环，返回最终文档内容。"""
         while self.state is not WorkflowState.DONE:
             match self.state:
-                case WorkflowState.INIT:
-                    self._handle_init()
                 case WorkflowState.DRAFTING:
                     self._handle_drafting()
                 case WorkflowState.CRITIQUE:
@@ -74,33 +78,22 @@ class Orchestrator:
 
         return self.blackboard.current_draft
 
-    def _handle_init(self) -> None:
-        """收集用户输入，初始化黑板。"""
-        topic, doc_type, max_rounds = self.ui.get_user_input()
-        self.blackboard.topic = topic
-        self.blackboard.doc_type = doc_type
-        self.blackboard.max_rounds = max_rounds
-
-        self.ui.show_config_summary(self.blackboard)
-
-        self.blackboard.add_message(
-            Role.SYSTEM,
-            f"辩论开始。主题：{topic}，文档类型：{doc_type}，最大轮次：{max_rounds}",
-            tag="system",
-        )
-        self.state = WorkflowState.DRAFTING
-
     def _handle_drafting(self) -> None:
         """Proposer 提案 → Writer 初稿。"""
         self.ui.show_transition("提案与初稿")
 
+        stages = self.workflow.stages
+        render = self.workflow.render_instruction
+        topic = self.blackboard.topic
+        doc_type = self.blackboard.doc_type
+
         # Proposer 提案
         proposal = self._run_agent_with_display(
             role=Role.PROPOSER,
-            extra_instruction=(
-                f"请为以下主题撰写一份{self.blackboard.doc_type}的详细提案：\n"
-                f"主题：{self.blackboard.topic}\n\n"
-                "请提供完整的框架和核心内容。"
+            extra_instruction=render(
+                stages.drafting.proposer_instruction,
+                topic=topic,
+                doc_type=doc_type,
             ),
             tag="proposal",
         )
@@ -109,9 +102,9 @@ class Orchestrator:
         self.blackboard.update_draft(proposal)
         initial_draft = self._run_agent_with_display(
             role=Role.WRITER,
-            extra_instruction=(
-                "请基于提案者的方案，撰写完整的初稿文档。\n"
-                "要求：结构完整、内容详实、格式规范（Markdown）。"
+            extra_instruction=render(
+                stages.drafting.writer_instruction,
+                doc_type=doc_type,
             ),
             tag="draft",
         )
@@ -126,9 +119,9 @@ class Orchestrator:
 
         self._run_agent_with_display(
             role=Role.CRITIC,
-            extra_instruction=(
-                "请对当前草稿进行全面审查。\n"
-                "按优先级列出问题，并给出具体改进建议。"
+            extra_instruction=self.workflow.render_instruction(
+                self.workflow.stages.critique.instruction,
+                doc_type=self.blackboard.doc_type,
             ),
             tag="critique",
         )
@@ -144,14 +137,14 @@ class Orchestrator:
 
         # 获取最新的审查意见
         critiques = self.blackboard.get_messages_by_tag("critique")
-        latest_critique = critiques[-1].content if critiques else ""
+        latest_critique = critiques[-1].content[:2000] if critiques else ""
 
         revised = self._run_agent_with_display(
             role=Role.WRITER,
-            extra_instruction=(
-                "请根据审查者的反馈修改当前草稿。\n\n"
-                f"审查意见：\n{latest_critique[:2000]}\n\n"
-                "要求：精准针对问题改进，保留原有优点，输出完整修订后的文档。"
+            extra_instruction=self.workflow.render_instruction(
+                self.workflow.stages.revise.instruction,
+                doc_type=self.blackboard.doc_type,
+                latest_critique=latest_critique,
             ),
             tag="revision",
         )
@@ -166,13 +159,9 @@ class Orchestrator:
 
         final = self._run_agent_with_display(
             role=Role.WRITER,
-            extra_instruction=(
-                "请综合所有轮次的讨论和修改，输出最终版本的文档。\n"
-                "要求：\n"
-                "1. 整合全部合理建议\n"
-                "2. 确保内容完整、逻辑连贯\n"
-                "3. 使用标准 Markdown 格式\n"
-                "4. 可直接作为正式文档使用"
+            extra_instruction=self.workflow.render_instruction(
+                self.workflow.stages.synthesis.instruction,
+                doc_type=self.blackboard.doc_type,
             ),
             tag="final",
         )
