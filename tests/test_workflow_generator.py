@@ -27,19 +27,29 @@ from novaforge.utils.workflow_generator import (
 
 
 def _make_valid_draft() -> WorkflowDraft:
-    """创建一份字段完整的有效 WorkflowDraft。"""
+    """创建一份字段完整的有效 WorkflowDraft（v2.0 格式）。"""
     return WorkflowDraft(
         id="test-workflow",
         name="测试工作流",
         description="用于单元测试的工作流",
-        version="1.0.0",
-        proposer={
-            "system_prompt": "你是提案者。",
+        version="2.0.0",
+        proposer_a={
+            "system_prompt": "你是提案者 A。",
             "temperature": 0.8,
             "max_tokens": 4096,
         },
-        critic={
-            "system_prompt": "你是审查者。",
+        proposer_b={
+            "system_prompt": "你是提案者 B。",
+            "temperature": 0.7,
+            "max_tokens": 4096,
+        },
+        critic_a={
+            "system_prompt": "你是审查者 A。",
+            "temperature": 0.5,
+            "max_tokens": 4096,
+        },
+        critic_b={
+            "system_prompt": "你是审查者 B。",
             "temperature": 0.5,
             "max_tokens": 4096,
         },
@@ -48,11 +58,12 @@ def _make_valid_draft() -> WorkflowDraft:
             "temperature": 0.6,
             "max_tokens": 4096,
         },
-        drafting_proposer_instruction="请为{topic}撰写{doc_type}提案。",
-        drafting_writer_instruction="请撰写{doc_type}初稿。",
-        critique_instruction="请审查{doc_type}草稿。",
-        revise_instruction="审查意见：{latest_critique}\n请修改{doc_type}。",
-        synthesis_instruction="请输出最终{doc_type}。",
+        proposal_a_instruction="请为{topic}撰写{doc_type}提案（视角 A）。",
+        proposal_b_instruction="请为{topic}撰写{doc_type}提案（视角 B）。",
+        review_instruction="请审查提案。{proposal_a} {proposal_b}",
+        draft_instruction="请综合撰写{doc_type}初稿。{latest_reviews}",
+        debate_instruction="请对{doc_type}草稿辩论。",
+        rewrite_instruction="辩论意见：{latest_debate}\n请修改{doc_type}。",
     )
 
 
@@ -78,27 +89,28 @@ class TestWorkflowDraft:
         assert meta["id"] == "test-workflow"
         assert meta["name"] == "测试工作流"
         assert meta["description"] == "用于单元测试的工作流"
-        assert meta["version"] == "1.0.0"
+        assert meta["version"] == "2.0.0"
 
     def test_to_dict_roles_structure(self) -> None:
-        """roles 应包含 proposer / critic / writer 及其配置字段。"""
+        """roles 应包含 5 个角色及其配置字段。"""
         draft = _make_valid_draft()
         roles = draft.to_dict()["roles"]
-        for role_key in ("proposer", "critic", "writer"):
+        for role_key in ("proposer_a", "proposer_b", "critic_a", "critic_b", "writer"):
             assert role_key in roles
             assert "system_prompt" in roles[role_key]
             assert "temperature" in roles[role_key]
             assert "max_tokens" in roles[role_key]
 
     def test_to_dict_stages_structure(self) -> None:
-        """stages 应包含 drafting / critique / revise / synthesis 及其指令。"""
+        """stages 应包含 proposal / review / draft / debate / rewrite 及其指令。"""
         draft = _make_valid_draft()
         stages = draft.to_dict()["stages"]
-        assert "proposer_instruction" in stages["drafting"]
-        assert "writer_instruction" in stages["drafting"]
-        assert "instruction" in stages["critique"]
-        assert "instruction" in stages["revise"]
-        assert "instruction" in stages["synthesis"]
+        assert "proposer_a_instruction" in stages["proposal"]
+        assert "proposer_b_instruction" in stages["proposal"]
+        assert "instruction" in stages["review"]
+        assert "instruction" in stages["draft"]
+        assert "instruction" in stages["debate"]
+        assert "instruction" in stages["rewrite"]
 
     def test_to_dict_passes_parse_workflow(self) -> None:
         """有效草稿的 to_dict 输出应通过 parse_workflow 验证。"""
@@ -107,25 +119,25 @@ class TestWorkflowDraft:
         wf = parse_workflow(data)
         assert wf.metadata.id == "test-workflow"
         assert wf.metadata.name == "测试工作流"
-        assert wf.roles.proposer.system_prompt == "你是提案者。"
-        assert wf.roles.proposer.temperature == 0.8
+        assert wf.roles.proposer_a.system_prompt == "你是提案者 A。"
+        assert wf.roles.proposer_a.temperature == 0.8
 
     def test_to_dict_roles_are_copies(self) -> None:
         """to_dict 返回的角色 dict 应为独立副本，修改不影响原 draft。"""
         draft = _make_valid_draft()
         data = draft.to_dict()
-        data["roles"]["proposer"]["system_prompt"] = "已修改"
-        assert draft.proposer["system_prompt"] == "你是提案者。"
+        data["roles"]["proposer_a"]["system_prompt"] = "已修改"
+        assert draft.proposer_a["system_prompt"] == "你是提案者 A。"
 
     def test_default_version(self) -> None:
-        """WorkflowDraft 默认 version 应为 '1.0.0'。"""
+        """WorkflowDraft 默认 version 应为 '2.0.0'。"""
         draft = WorkflowDraft()
-        assert draft.version == "1.0.0"
+        assert draft.version == "2.0.0"
 
-    def test_schema_version_is_1_0(self) -> None:
-        """to_dict 输出的 schema_version 应为 '1.0'。"""
+    def test_schema_version_is_2_0(self) -> None:
+        """to_dict 输出的 schema_version 应为 '2.0'。"""
         draft = _make_valid_draft()
-        assert draft.to_dict()["schema_version"] == "1.0"
+        assert draft.to_dict()["schema_version"] == "2.0"
 
 
 # ---------- TestTemplateVarValidation ----------
@@ -136,14 +148,17 @@ class TestTemplateVarValidation:
 
     def test_allowed_vars_pass(self) -> None:
         """白名单内的变量应返回空列表。"""
-        text = "请为{topic}撰写{doc_type}，参考{latest_critique}。"
+        text = "请为{topic}撰写{doc_type}，参考{proposal_a}和{proposal_b}。"
         assert validate_template_vars(text) == []
 
     def test_single_allowed_var(self) -> None:
         """单个白名单变量应通过。"""
         assert validate_template_vars("{topic}") == []
         assert validate_template_vars("{doc_type}") == []
-        assert validate_template_vars("{latest_critique}") == []
+        assert validate_template_vars("{latest_reviews}") == []
+        assert validate_template_vars("{latest_debate}") == []
+        assert validate_template_vars("{proposal_a}") == []
+        assert validate_template_vars("{proposal_b}") == []
 
     def test_no_vars_pass(self) -> None:
         """不含模板变量的文本应通过。"""
@@ -202,7 +217,7 @@ class TestSaveAndValidate:
 
         wf = registry.get("test-workflow")
         assert wf.metadata.name == "测试工作流"
-        assert wf.roles.proposer.system_prompt == "你是提案者。"
+        assert wf.roles.proposer_a.system_prompt == "你是提案者 A。"
 
     def test_save_and_get_by_name(self, tmp_path: Path) -> None:
         """保存的工作流应能按名称查询。"""
@@ -224,24 +239,24 @@ class TestSaveAndValidate:
     def test_invalid_draft_rejected(self) -> None:
         """空 system_prompt 的草稿应被 parse_workflow 拒绝。"""
         draft = _make_valid_draft()
-        draft.proposer["system_prompt"] = ""
+        draft.proposer_a["system_prompt"] = ""
         with pytest.raises(WorkflowValidationError):
             parse_workflow(draft.to_dict())
 
     def test_missing_instruction_rejected(self) -> None:
         """空指令的草稿应被 parse_workflow 拒绝。"""
         draft = _make_valid_draft()
-        draft.critique_instruction = ""
+        draft.review_instruction = ""
         data = draft.to_dict()
-        # critique.instruction 存在但为空字符串，不会触发 "缺少 instruction" 错误
+        # review.instruction 存在但为空字符串，不会触发 "缺少 instruction" 错误
         # 但 parse_workflow 对空字符串的 instruction 不做强制校验（仅校验存在性）
         # 因此此处只测试结构正确性
-        assert data["stages"]["critique"]["instruction"] == ""
+        assert data["stages"]["review"]["instruction"] == ""
 
     def test_invalid_template_var_rejected(self) -> None:
         """含非法模板变量的草稿应被 parse_workflow 拒绝。"""
         draft = _make_valid_draft()
-        draft.critique_instruction = "请审查{invalid_var}。"
+        draft.review_instruction = "请审查{invalid_var}。"
         with pytest.raises(WorkflowValidationError, match="包含未知模板变量"):
             parse_workflow(draft.to_dict())
 

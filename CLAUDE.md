@@ -4,12 +4,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概览
 
-NovaForge 是一个**多智能体协作与建设性辩论** CLI 应用，通过 OpenAI API 驱动多角色智能体进行结构化辩论，生成高质量商业计划书。
+NovaForge 是一个**多智能体协作与建设性辩论** CLI 应用，通过 OpenAI API 驱动多角色智能体进行结构化辩论，生成高质量文档（商业计划书、市场分析等）。
 
 **核心特性**：
-- 多角色智能体系统（Proposer, Critic, Writer）
-- 有限状态机驱动的辩论工作流
-- 共享黑板模式存储全局状态与消息历史
+- 五角色智能体系统（Proposer A/B, Critic A/B, Writer），通过 `AgentSlot` 区分实例
+- 有限状态机驱动的双提案+交叉审查+辩论工作流（v2.0）
+- 共享黑板模式存储全局状态与消息历史，`sender` 字段区分同角色多实例
 - Rich CLI 界面和结构化日志记录
 
 ## 快速命令
@@ -68,23 +68,32 @@ main() - 组装所有组件
   └→ BaseAgent × N（多角色代理）
 ```
 
-### 工作流状态机（FSM）
+### 工作流状态机（FSM）v2.0
 
 ```
-INIT (初始化)
+PROPOSAL (双提案者 A/B 各自独立提案)
   ↓
-DRAFTING (提议人生成初稿)
+REVIEW (双审查者 A/B 交叉审查两份提案，ABAB 循环 review_rounds 次)
   ↓
-CRITIQUE (批评者分析和提建议)
+DRAFT (Writer 综合提案+审查意见撰写初稿，round_count +1)
   ↓
-REVISE ↔ CRITIQUE (修订-批评循环，默认2轮)
-  ↓
-SYNTHESIS (综合者生成最终文档)
+DEBATE ←─────────────────────────────┐
+  (双审查者 A/B 交叉辩论当前草稿，           │
+   ABAB 循环 debate_rounds 次)           │
+  ↓                                      │
+REWRITE (Writer 根据辩论意见修稿，         │
+   round_count +1)                        │
+  │  未达 max_rounds ──────────────────────┘
+  │  已达 max_rounds
   ↓
 DONE (完成)
 ```
 
 **状态定义位置**: `novaforge/core/orchestrator.py::WorkflowState`
+
+**关键辅助方法**（`Orchestrator`）:
+- `_get_proposal_texts()` — 从黑板提取提案 A/B 截断文本
+- `_run_abab_loop()` — 通用 ABAB 交叉循环（REVIEW/DEBATE 共用）
 
 ### 关键组件
 
@@ -99,32 +108,33 @@ DONE (完成)
 
 **核心数据结构**:
 ```python
-Message: 不可变消息记录（角色、内容、时间戳、轮次、标签）
-Blackboard: 包含 history、current_draft、round_count、max_rounds
-Role: 枚举（SYSTEM, PROPOSER, CRITIC, WRITER）
+Message: 不可变消息记录（role, content, timestamp, round_number, tag, sender）
+Blackboard: history, current_draft, round_count, max_rounds, review_rounds, debate_rounds
+Role: 枚举（SYSTEM, PROPOSER, CRITIC, WRITER）  # 语义分类，不区分 A/B
 ```
 
 **常用方法**:
-- `add_message()` - 记录消息到历史
+- `add_message(role, content, tag, sender)` - 记录消息，sender 区分同角色多实例
 - `update_draft()` - 更新当前草稿
 - `increment_round()` - 递增轮次
-- `get_history_for_llm()` - 格式化历史为 LLM API 格式
-- `get_messages_by_tag()` / `get_messages_by_role()` - 筛选消息
-- `context_summary` - 生成上下文摘要字符串
+- `get_history_for_llm()` - 格式化历史为 LLM API 格式（最多 10 条 × 500 字）
+- `get_messages_by_tag()` / `get_messages_by_sender()` - 筛选消息
+- `context_summary` - 生成上下文摘要（不含草稿，避免双重注入）
 
 #### 2. Orchestrator (FSM 主循环)
 **文件**: `novaforge/core/orchestrator.py`
 
 **职责**:
-- 驱动状态机主循环
-- 按阶段协调不同 Agent 的执行
+- 驱动状态机主循环（5 个状态 + DONE）
+- 按阶段协调不同 AgentSlot 的执行
 - 管理黑板和 UI 更新
 
 **调用链**:
-1. Orchestrator.run_workflow() 启动状态机
-2. 每个状态调用对应 Agent 的 call() 方法
-3. Agent 返回输出，Orchestrator 更新黑板
-4. 状态机推进到下一阶段
+1. `Orchestrator.run_workflow()` 启动状态机
+2. 每个状态调用 `_handle_*()` 方法
+3. `_handle_review/debate` 委托给 `_run_abab_loop()` 执行 ABAB 循环
+4. Agent 返回输出，Orchestrator 更新黑板
+5. 状态机推进到下一阶段
 
 #### 3. BaseAgent (通用智能体)
 **文件**: `novaforge/core/agent.py`
@@ -133,30 +143,25 @@ Role: 枚举（SYSTEM, PROPOSER, CRITIC, WRITER）
 - 角色差异完全由 `AgentConfig.system_prompt` 决定
 - 通过依赖注入 (DI) 获得 OpenAI client 和配置
 
-**关键方法**:
-- `build_messages()` - 构造 LLM 消息列表（系统提示 → 上下文 → 历史 → 指令）
-- `call()` - 调用 OpenAI API 并返回流式/完整输出
-- `call_streaming()` - 流式输出模式
-
-**消息结构**:
+**消息注入顺序** (`build_messages`):
 1. System message: 角色系统提示
-2. Context: 主题、文档类型、当前轮次摘要
-3. Draft: 当前草稿预览
-4. History: 近期消息历史（最多 10 条，每条最多 500 字）
-5. Instruction: 本轮额外指令
+2. Context: `blackboard.context_summary`（主题、轮次，不含草稿）
+3. Draft: 完整草稿（最多 3000 字，单独注入，不与 context 重复）
+4. History: 近期消息历史（最多 10 条 × 500 字）
+5. Instruction: 本轮额外指令（含渲染后的提案/审查引用）
 
-#### 4. Agent Roles & Prompts
-**文件**: `novaforge/roles/prompts.py`
+#### 4. AgentSlot & Roles & Prompts
+**文件**: `novaforge/core/slots.py`, `novaforge/roles/prompts.py`
 
-**内容**:
-- `AgentConfig` 数据类（system_prompt、model、temperature 等）
-- `create_agent_configs()` 工厂函数，生成四个角色的配置：
-  - **PROPOSER**: 初始提议人，生成初稿
-  - **CRITIC**: 批评者，分析初稿并提建议
-  - **WRITER**: 综合者，根据反馈生成最终文档
-  - **SYSTEM**: 系统消息角色（辅助）
+**AgentSlot**（`slots.py`）:
+- 五个实例标识枚举：`PROPOSER_A/B`, `CRITIC_A/B`, `WRITER`
+- `SLOT_TO_ROLE` 映射：AgentSlot → Role（两个 Proposer 都映射到 `Role.PROPOSER`）
 
-**扩展方式**: 修改 system_prompt 字符串即可调整角色行为，无需改代码
+**AgentConfig**（`prompts.py`）:
+- `create_agent_configs(workflow)` 工厂函数，按 AgentSlot 生成五份配置
+- UI 展示（颜色、名称）与角色提示词均由此模块集中管理
+
+**扩展方式**: 修改 JSON 工作流的 `roles.*.system_prompt` 即可调整角色行为，无需改代码
 
 #### 5. Utilities
 **文件**: `novaforge/utils/`
@@ -167,58 +172,52 @@ Role: 枚举（SYSTEM, PROPOSER, CRITIC, WRITER）
 
 ### 添加新的 Agent 角色
 
-1. **修改 `novaforge/roles/prompts.py`**:
+1. **在 `novaforge/core/slots.py` 中添加新 AgentSlot**:
    ```python
-   # 在 create_agent_configs() 中添加新角色配置
-   Role.NEW_ROLE: AgentConfig(
-       system_prompt="你的角色定义...",
-       model="gpt-4",
-       temperature=0.7,
-   )
+   class AgentSlot(Enum):
+       FACT_CHECKER = "fact_checker"  # 新角色
+   SLOT_TO_ROLE[AgentSlot.FACT_CHECKER] = Role.CRITIC
    ```
 
-2. **修改 `novaforge/core/orchestrator.py`**:
-   ```python
-   # 在 WorkflowState 中添加新阶段（如需要）
-   # 在 run_workflow() 的主循环中添加对新 Agent 的调用
-   ```
+2. **在 JSON 工作流中添加角色配置**（`roles.fact_checker.system_prompt`）并更新 `_ROLE_KEYS`。
 
-3. **更新 `novaforge/core/blackboard.py`**:
-   ```python
-   # 若需要新角色，在 Role 枚举中添加
-   ```
+3. **在 `novaforge/roles/prompts.py`** 中注册颜色/名称，并在 `create_agent_configs()` 中加入映射。
+
+4. **在 `novaforge/core/orchestrator.py`** 中按需新增状态或扩展现有 ABAB 循环的 `slots` 列表。
 
 ### 修改工作流
 
 **编排器文件**: `novaforge/core/orchestrator.py::run_workflow()`
 
-**当前流程**:
-1. 初始化 → Proposer 草稿 → Critic 评价
-2. 循环修订 (2 轮):
-   - Proposer 修订 → Critic 评价
-3. Writer 综合 → 完成
+**当前流程**（v2.0）:
+1. PROPOSAL：双提案者各自生成提案
+2. REVIEW：双审查者 ABAB 交叉审查（`review_rounds` 轮）
+3. DRAFT：Writer 综合所有内容生成初稿
+4. DEBATE → REWRITE 循环（`max_rounds` 次）：双审查者辩论 + Writer 修稿
 
-**修改方式**: 直接在 `run_workflow()` 中调整状态切换逻辑，例如修改 `max_rounds` 或添加新的条件分支。
+**常见调整**:
+- 修改轮次：`Blackboard.max_rounds` / `review_rounds` / `debate_rounds`
+- 调整 ABAB 参与者：在 `_handle_review/debate` 中修改 `slots` 列表
+- 新增阶段：在 `WorkflowState` 中添加枚举值，在 `run_workflow()` 的 match 中添加分支
 
 ### 测试策略
 
-**当前状态**: 暂无测试代码（`tests/` 目录不存在）
+**当前状态**: `tests/` 目录已有工作流验证和工作流生成器测试
 
-**建议的测试结构**:
+**建议补充**:
 ```
 tests/
   ├── test_blackboard.py       # Blackboard 数据结构和方法
-  ├── test_agent.py            # BaseAgent 消息构造和 API 调用
-  ├── test_orchestrator.py     # 工作流状态机逻辑
-  ├── test_prompts.py          # Agent 配置工厂函数
+  ├── test_agent.py            # BaseAgent 消息构造（build_messages 层）
+  ├── test_orchestrator.py     # 工作流状态机状态转移
   └── conftest.py              # pytest fixtures (mock OpenAI client 等)
 ```
 
 **编写测试时**:
-- 使用 pytest fixtures 提供 mock OpenAI client
-- 为 Blackboard 的 `add_message()`, `update_draft()` 等方法编写单元测试
-- 模拟 Agent 的 API 调用，验证消息构造和状态更新逻辑
-- 测试状态机的状态转移和条件判断
+- Mock `OpenAI.chat.completions.create()` 返回预设响应
+- 测试 `build_messages()` 中草稿/历史注入顺序
+- 验证 `_run_abab_loop()` 调用次数（`rounds × len(slots)` 次）
+- 测试 `has_reached_max_rounds` 边界条件
 
 ### 代码风格与约定
 
@@ -235,7 +234,7 @@ tests/
 - 类: PascalCase (`BaseAgent`, `Orchestrator`)
 - 方法/函数: snake_case (`add_message`, `build_messages`)
 - 常量: UPPER_SNAKE_CASE
-- 枚举: PascalCase，值为 lowercase (`Role.PROPOSER`, `WorkflowState.DRAFTING`)
+- 枚举: PascalCase，值为 lowercase (`Role.PROPOSER`, `WorkflowState.PROPOSAL`)
 
 **中文注释**: 所有文档字符串、函数说明使用中文
 
@@ -245,6 +244,7 @@ tests/
 |------|------|
 | 入口点 | `run.py` |
 | 共享状态管理 | `novaforge/core/blackboard.py` |
+| AgentSlot 实例枚举 | `novaforge/core/slots.py` |
 | 工作流编排 | `novaforge/core/orchestrator.py` |
 | 智能体基类 | `novaforge/core/agent.py` |
 | 角色提示配置 | `novaforge/roles/prompts.py` |

@@ -63,21 +63,31 @@ _AI_GENERATION_SYSTEM_PROMPT = """你是一个工作流生成专家，根据用�
 请按照以下 JSON Schema 生成完整的工作流配置：
 
 {
-    "schema_version": "1.0",
+    "schema_version": "2.0",
     "metadata": {
         "id": "工作流唯一标识（仅小写字母、数字和连字符）",
         "name": "工作流名称",
         "description": "工作流描述",
-        "version": "1.0.0"
+        "version": "2.0.0"
     },
     "roles": {
-        "proposer": {
-            "system_prompt": "提案者角色提示词",
+        "proposer_a": {
+            "system_prompt": "提案者 A 角色提示词（偏创新/宏观）",
             "temperature": 0.8,
             "max_tokens": 4096
         },
-        "critic": {
-            "system_prompt": "审查者角色提示词",
+        "proposer_b": {
+            "system_prompt": "提案者 B 角色提示词（偏务实/细节）",
+            "temperature": 0.7,
+            "max_tokens": 4096
+        },
+        "critic_a": {
+            "system_prompt": "审查者 A 角色提示词（偏战略/宏观视角）",
+            "temperature": 0.5,
+            "max_tokens": 4096
+        },
+        "critic_b": {
+            "system_prompt": "审查者 B 角色提示词（偏执行/细节视角）",
             "temperature": 0.5,
             "max_tokens": 4096
         },
@@ -88,18 +98,21 @@ _AI_GENERATION_SYSTEM_PROMPT = """你是一个工作流生成专家，根据用�
         }
     },
     "stages": {
-        "drafting": {
-            "proposer_instruction": "提案者在 DRAFTING 阶段的指令",
-            "writer_instruction": "撰稿者在 DRAFTING 阶段的指令"
+        "proposal": {
+            "proposer_a_instruction": "提案者 A 在 PROPOSAL 阶段的指令",
+            "proposer_b_instruction": "提案者 B 在 PROPOSAL 阶段的指令"
         },
-        "critique": {
-            "instruction": "批评阶段指令"
+        "review": {
+            "instruction": "交叉审查阶段指令"
         },
-        "revise": {
-            "instruction": "修订阶段指令"
+        "draft": {
+            "instruction": "综合撰稿阶段指令"
         },
-        "synthesis": {
-            "instruction": "综合阶段指令"
+        "debate": {
+            "instruction": "交叉辩论阶段指令"
+        },
+        "rewrite": {
+            "instruction": "修稿阶段指令"
         }
     }
 }
@@ -107,12 +120,14 @@ _AI_GENERATION_SYSTEM_PROMPT = """你是一个工作流生成专家，根据用�
 【关键要求】
 1. metadata.id 必须仅包含小写字母（a-z）、数字（0-9）和连字符（-），不能为空
 2. metadata 的 name、description、version 都必须是非空字符串
-3. 每个 role（proposer/critic/writer）都必须有 system_prompt、temperature、max_tokens
+3. 每个 role 都必须有 system_prompt、temperature、max_tokens
 4. temperature 的范围是 0.0-2.0
-5. max_tokens 通常为 4096，可根据场景调整为 2048、8192 等
+5. max_tokens 通常为 4096，可根据场景调整
 6. 所有 stage 指令都必须是非空字符串
-7. 指令中可使用的模板变量只有：{topic}、{doc_type}、{latest_critique}，不允许其他变量
-8. 必须直接输出完整的 JSON 对象，不要加入代码块标记（```）或额外说明
+7. 指令中可使用的模板变量只有：{topic}、{doc_type}、{proposal_a}、{proposal_b}、{latest_reviews}、{latest_debate}
+8. 必须直接输出完整的 JSON 对象，不要加入代码块标记或额外说明
+9. proposer_a 和 proposer_b 应从不同视角提案
+10. critic_a 和 critic_b 应从不同维度审查
 
 【生成原则】
 - 根据用户描述推断工作流的具体用途，生成符合该用途的角色 system_prompt
@@ -171,22 +186,25 @@ class WorkflowDraft:
     id: str = ""
     name: str = ""
     description: str = ""
-    version: str = "1.0.0"
+    version: str = "2.0.0"
     # 角色配置（每个是 dict，含 system_prompt / temperature / max_tokens）
-    proposer: dict = field(default_factory=dict)
-    critic: dict = field(default_factory=dict)
+    proposer_a: dict = field(default_factory=dict)
+    proposer_b: dict = field(default_factory=dict)
+    critic_a: dict = field(default_factory=dict)
+    critic_b: dict = field(default_factory=dict)
     writer: dict = field(default_factory=dict)
     # 阶段指令
-    drafting_proposer_instruction: str = ""
-    drafting_writer_instruction: str = ""
-    critique_instruction: str = ""
-    revise_instruction: str = ""
-    synthesis_instruction: str = ""
+    proposal_a_instruction: str = ""
+    proposal_b_instruction: str = ""
+    review_instruction: str = ""
+    draft_instruction: str = ""
+    debate_instruction: str = ""
+    rewrite_instruction: str = ""
 
     def to_dict(self) -> dict:
         """转换为与 parse_workflow() 兼容的完整 dict。"""
         return {
-            "schema_version": "1.0",
+            "schema_version": "2.0",
             "metadata": {
                 "id": self.id,
                 "name": self.name,
@@ -194,23 +212,28 @@ class WorkflowDraft:
                 "version": self.version,
             },
             "roles": {
-                "proposer": dict(self.proposer),
-                "critic": dict(self.critic),
+                "proposer_a": dict(self.proposer_a),
+                "proposer_b": dict(self.proposer_b),
+                "critic_a": dict(self.critic_a),
+                "critic_b": dict(self.critic_b),
                 "writer": dict(self.writer),
             },
             "stages": {
-                "drafting": {
-                    "proposer_instruction": self.drafting_proposer_instruction,
-                    "writer_instruction": self.drafting_writer_instruction,
+                "proposal": {
+                    "proposer_a_instruction": self.proposal_a_instruction,
+                    "proposer_b_instruction": self.proposal_b_instruction,
                 },
-                "critique": {
-                    "instruction": self.critique_instruction,
+                "review": {
+                    "instruction": self.review_instruction,
                 },
-                "revise": {
-                    "instruction": self.revise_instruction,
+                "draft": {
+                    "instruction": self.draft_instruction,
                 },
-                "synthesis": {
-                    "instruction": self.synthesis_instruction,
+                "debate": {
+                    "instruction": self.debate_instruction,
+                },
+                "rewrite": {
+                    "instruction": self.rewrite_instruction,
                 },
             },
         }
@@ -531,18 +554,20 @@ class WorkflowGenerator:
         # version：带默认值
         draft.version = Prompt.ask(
             "版本号",
-            default=draft.version or "1.0.0",
+            default=draft.version or "2.0.0",
             console=self.console,
         ).strip()
 
     def _step3_roles(self, draft: WorkflowDraft) -> None:
-        """步骤 3：依次配置 proposer → critic → writer 三个角色。"""
+        """步骤 3：依次配置 5 个角色。"""
         self.console.print()
         self.console.print(Rule("步骤 3：配置角色", style=COLOR_SYSTEM))
 
         role_specs = [
-            ("proposer", "提案者 (Proposer)"),
-            ("critic", "审查者 (Critic)"),
+            ("proposer_a", "提案者 A (Proposer A)"),
+            ("proposer_b", "提案者 B (Proposer B)"),
+            ("critic_a", "审查者 A (Critic A)"),
+            ("critic_b", "审查者 B (Critic B)"),
             ("writer", "撰稿者 (Writer)"),
         ]
         for attr_name, label in role_specs:
@@ -561,11 +586,12 @@ class WorkflowGenerator:
         self.console.print()
 
         stage_specs = [
-            ("drafting_proposer_instruction", "DRAFTING 阶段 - 提案者指令"),
-            ("drafting_writer_instruction", "DRAFTING 阶段 - 撰稿者指令"),
-            ("critique_instruction", "CRITIQUE 阶段指令"),
-            ("revise_instruction", "REVISE 阶段指令"),
-            ("synthesis_instruction", "SYNTHESIS 阶段指令"),
+            ("proposal_a_instruction", "PROPOSAL 阶段 - 提案者 A 指令"),
+            ("proposal_b_instruction", "PROPOSAL 阶段 - 提案者 B 指令"),
+            ("review_instruction", "REVIEW 阶段指令"),
+            ("draft_instruction", "DRAFT 阶段指令"),
+            ("debate_instruction", "DEBATE 阶段指令"),
+            ("rewrite_instruction", "REWRITE 阶段指令"),
         ]
 
         for attr_name, label in stage_specs:
@@ -784,20 +810,23 @@ class WorkflowGenerator:
             draft.id = meta.get("id", "")
         draft.name = meta.get("name", "")
         draft.description = meta.get("description", "")
-        draft.version = meta.get("version", "1.0.0")
+        draft.version = meta.get("version", "2.0.0")
 
         roles = data.get("roles", {})
-        draft.proposer = dict(roles.get("proposer", {}))
-        draft.critic = dict(roles.get("critic", {}))
+        draft.proposer_a = dict(roles.get("proposer_a", {}))
+        draft.proposer_b = dict(roles.get("proposer_b", {}))
+        draft.critic_a = dict(roles.get("critic_a", {}))
+        draft.critic_b = dict(roles.get("critic_b", {}))
         draft.writer = dict(roles.get("writer", {}))
 
         stages = data.get("stages", {})
-        drafting = stages.get("drafting", {})
-        draft.drafting_proposer_instruction = drafting.get("proposer_instruction", "")
-        draft.drafting_writer_instruction = drafting.get("writer_instruction", "")
-        draft.critique_instruction = stages.get("critique", {}).get("instruction", "")
-        draft.revise_instruction = stages.get("revise", {}).get("instruction", "")
-        draft.synthesis_instruction = stages.get("synthesis", {}).get("instruction", "")
+        proposal = stages.get("proposal", {})
+        draft.proposal_a_instruction = proposal.get("proposer_a_instruction", "")
+        draft.proposal_b_instruction = proposal.get("proposer_b_instruction", "")
+        draft.review_instruction = stages.get("review", {}).get("instruction", "")
+        draft.draft_instruction = stages.get("draft", {}).get("instruction", "")
+        draft.debate_instruction = stages.get("debate", {}).get("instruction", "")
+        draft.rewrite_instruction = stages.get("rewrite", {}).get("instruction", "")
 
     @staticmethod
     def _workflow_to_dict(wf: WorkflowDefinition) -> dict:
@@ -811,15 +840,25 @@ class WorkflowGenerator:
                 "version": wf.metadata.version,
             },
             "roles": {
-                "proposer": {
-                    "system_prompt": wf.roles.proposer.system_prompt,
-                    "temperature": wf.roles.proposer.temperature,
-                    "max_tokens": wf.roles.proposer.max_tokens,
+                "proposer_a": {
+                    "system_prompt": wf.roles.proposer_a.system_prompt,
+                    "temperature": wf.roles.proposer_a.temperature,
+                    "max_tokens": wf.roles.proposer_a.max_tokens,
                 },
-                "critic": {
-                    "system_prompt": wf.roles.critic.system_prompt,
-                    "temperature": wf.roles.critic.temperature,
-                    "max_tokens": wf.roles.critic.max_tokens,
+                "proposer_b": {
+                    "system_prompt": wf.roles.proposer_b.system_prompt,
+                    "temperature": wf.roles.proposer_b.temperature,
+                    "max_tokens": wf.roles.proposer_b.max_tokens,
+                },
+                "critic_a": {
+                    "system_prompt": wf.roles.critic_a.system_prompt,
+                    "temperature": wf.roles.critic_a.temperature,
+                    "max_tokens": wf.roles.critic_a.max_tokens,
+                },
+                "critic_b": {
+                    "system_prompt": wf.roles.critic_b.system_prompt,
+                    "temperature": wf.roles.critic_b.temperature,
+                    "max_tokens": wf.roles.critic_b.max_tokens,
                 },
                 "writer": {
                     "system_prompt": wf.roles.writer.system_prompt,
@@ -828,13 +867,14 @@ class WorkflowGenerator:
                 },
             },
             "stages": {
-                "drafting": {
-                    "proposer_instruction": wf.stages.drafting.proposer_instruction,
-                    "writer_instruction": wf.stages.drafting.writer_instruction,
+                "proposal": {
+                    "proposer_a_instruction": wf.stages.proposal.proposer_a_instruction,
+                    "proposer_b_instruction": wf.stages.proposal.proposer_b_instruction,
                 },
-                "critique": {"instruction": wf.stages.critique.instruction},
-                "revise": {"instruction": wf.stages.revise.instruction},
-                "synthesis": {"instruction": wf.stages.synthesis.instruction},
+                "review": {"instruction": wf.stages.review.instruction},
+                "draft": {"instruction": wf.stages.draft.instruction},
+                "debate": {"instruction": wf.stages.debate.instruction},
+                "rewrite": {"instruction": wf.stages.rewrite.instruction},
             },
         }
 

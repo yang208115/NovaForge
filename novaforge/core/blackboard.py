@@ -28,7 +28,8 @@ class Message:
         content: 消息内容。
         timestamp: 创建时间戳。
         round_number: 所属辩论轮次。
-        tag: 消息标签，用于分类检索（如 "draft" / "critique" / "revision"）。
+        tag: 消息标签，用于分类检索（如 "proposal" / "review" / "debate"）。
+        sender: 具体发送者标识（如 "proposer_a" / "critic_b"），用于区分同角色多实例。
     """
 
     role: Role
@@ -36,6 +37,7 @@ class Message:
     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     round_number: int = 0
     tag: str = ""
+    sender: str = ""
 
 
 @dataclass
@@ -48,7 +50,9 @@ class Blackboard:
         history: 全部消息历史。
         current_draft: 当前草稿内容。
         round_count: 已完成的辩论轮次。
-        max_rounds: 最大辩论轮次。
+        max_rounds: 最大辩论轮次（DEBATE→REWRITE 循环次数）。
+        review_rounds: 交叉审查轮次（REVIEW 阶段中 ABAB 循环次数）。
+        debate_rounds: 交叉辩论轮次（DEBATE 阶段中 ABAB 循环次数）。
     """
 
     topic: str = ""
@@ -57,12 +61,15 @@ class Blackboard:
     current_draft: str = ""
     round_count: int = 0
     max_rounds: int = 2
+    review_rounds: int = 2
+    debate_rounds: int = 2
 
     def add_message(
         self,
         role: Role,
         content: str,
         tag: str = "",
+        sender: str = "",
     ) -> Message:
         """添加一条消息到历史记录。"""
         msg = Message(
@@ -70,6 +77,7 @@ class Blackboard:
             content=content,
             round_number=self.round_count,
             tag=tag,
+            sender=sender,
         )
         self.history.append(msg)
         return msg
@@ -94,7 +102,9 @@ class Blackboard:
         result: list[dict[str, str]] = []
         for msg in recent:
             truncated = msg.content[:max_chars] + "..." if len(msg.content) > max_chars else msg.content
-            prefix = f"[{msg.role.value.upper()}] "
+            # 优先使用 sender 标识（如 PROPOSER_A），回退到 role
+            label = msg.sender.upper() if msg.sender else msg.role.value.upper()
+            prefix = f"[{label}] "
             result.append({"role": "user", "content": prefix + truncated})
         return result
 
@@ -106,6 +116,10 @@ class Blackboard:
         """按角色筛选消息。"""
         return [m for m in self.history if m.role == role]
 
+    def get_messages_by_sender(self, sender: str) -> list[Message]:
+        """按发送者标识筛选消息。"""
+        return [m for m in self.history if m.sender == sender]
+
     @property
     def has_reached_max_rounds(self) -> bool:
         """是否已达到最大辩论轮次。"""
@@ -113,15 +127,13 @@ class Blackboard:
 
     @property
     def context_summary(self) -> str:
-        """生成当前上下文摘要，用于注入 Agent 提示。"""
-        parts = [
+        """生成当前上下文摘要，用于注入 Agent 提示。
+
+        草稿内容由 BaseAgent.build_messages() 单独注入，此处不再重复，避免 token 浪费。
+        """
+        return "\n".join([
             f"主题：{self.topic}",
             f"文档类型：{self.doc_type}",
             f"当前轮次：{self.round_count}/{self.max_rounds}",
-        ]
-        if self.current_draft:
-            draft_preview = self.current_draft[:300]
-            if len(self.current_draft) > 300:
-                draft_preview += "…（已截断）"
-            parts.append(f"当前草稿摘要：\n{draft_preview}")
-        return "\n".join(parts)
+            f"审查轮次：{self.review_rounds}，辩论轮次：{self.debate_rounds}",
+        ])

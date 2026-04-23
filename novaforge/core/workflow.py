@@ -2,6 +2,9 @@
 
 提供 JSON 工作流文件的数据模型、验证逻辑和注册中心，
 实现文档类型配置与 Python 代码解耦。
+
+v2.0 数据模型：5 角色（proposer_a/b, critic_a/b, writer）+ 5 阶段
+（proposal, review, draft, debate, rewrite）。
 """
 
 from __future__ import annotations
@@ -12,7 +15,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # 模板变量白名单：仅允许这些占位符出现在指令模板中
-_ALLOWED_TEMPLATE_VARS = frozenset({"topic", "doc_type", "latest_critique"})
+_ALLOWED_TEMPLATE_VARS = frozenset({
+    "topic", "doc_type", "proposal_a", "proposal_b", "latest_reviews", "latest_debate",
+})
 
 # 模板变量正则：匹配 {var_name} 形式的占位符
 _TEMPLATE_VAR_RE = re.compile(r"\{(\w+)\}")
@@ -49,24 +54,26 @@ class RoleConfig:
 
 @dataclass(frozen=True, slots=True)
 class RolesConfig:
-    """三个角色的配置集合。"""
+    """五个角色的配置集合。"""
 
-    proposer: RoleConfig
-    critic: RoleConfig
+    proposer_a: RoleConfig
+    proposer_b: RoleConfig
+    critic_a: RoleConfig
+    critic_b: RoleConfig
     writer: RoleConfig
 
 
 @dataclass(frozen=True, slots=True)
-class DraftingStage:
-    """DRAFTING 阶段指令配置。"""
+class ProposalStage:
+    """PROPOSAL 阶段指令配置（双提案者）。"""
 
-    proposer_instruction: str
-    writer_instruction: str
+    proposer_a_instruction: str
+    proposer_b_instruction: str
 
 
 @dataclass(frozen=True, slots=True)
 class SingleInstructionStage:
-    """通用单指令阶段配置（CRITIQUE / REVISE / SYNTHESIS 共用）。"""
+    """通用单指令阶段配置（REVIEW / DRAFT / DEBATE / REWRITE 共用）。"""
 
     instruction: str
 
@@ -75,10 +82,11 @@ class SingleInstructionStage:
 class StagesConfig:
     """全部阶段的指令配置。"""
 
-    drafting: DraftingStage
-    critique: SingleInstructionStage
-    revise: SingleInstructionStage
-    synthesis: SingleInstructionStage
+    proposal: ProposalStage
+    review: SingleInstructionStage
+    draft: SingleInstructionStage
+    debate: SingleInstructionStage
+    rewrite: SingleInstructionStage
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +116,9 @@ class WorkflowDefinition:
 
 # ---------- 验证逻辑 ----------
 
+_ROLE_KEYS = ("proposer_a", "proposer_b", "critic_a", "critic_b", "writer")
+_STAGE_KEYS = ("proposal", "review", "draft", "debate", "rewrite")
+
 
 def _validate_raw(data: dict) -> None:
     """验证原始 JSON dict 的结构和内容。
@@ -133,11 +144,11 @@ def _validate_raw(data: dict) -> None:
         if not isinstance(metadata[key], str) or not metadata[key].strip():
             raise WorkflowValidationError(f"metadata.{key} 必须是非空字符串")
 
-    # roles 必填字段
+    # roles 必填字段（5 个角色）
     roles = data["roles"]
     if not isinstance(roles, dict):
         raise WorkflowValidationError("roles 必须是对象")
-    for role_key in ("proposer", "critic", "writer"):
+    for role_key in _ROLE_KEYS:
         if role_key not in roles:
             raise WorkflowValidationError(f"roles 缺少必填角色：{role_key}")
         role_data = roles[role_key]
@@ -148,24 +159,24 @@ def _validate_raw(data: dict) -> None:
         if not isinstance(role_data["system_prompt"], str) or not role_data["system_prompt"].strip():
             raise WorkflowValidationError(f"roles.{role_key}.system_prompt 必须是非空字符串")
 
-    # stages 必填字段
+    # stages 必填字段（5 个阶段）
     stages = data["stages"]
     if not isinstance(stages, dict):
         raise WorkflowValidationError("stages 必须是对象")
-    for stage_key in ("drafting", "critique", "revise", "synthesis"):
+    for stage_key in _STAGE_KEYS:
         if stage_key not in stages:
             raise WorkflowValidationError(f"stages 缺少必填阶段：{stage_key}")
 
-    # drafting 阶段特殊检查
-    drafting = stages["drafting"]
-    if not isinstance(drafting, dict):
-        raise WorkflowValidationError("stages.drafting 必须是对象")
-    for field in ("proposer_instruction", "writer_instruction"):
-        if field not in drafting:
-            raise WorkflowValidationError(f"stages.drafting 缺少必填字段：{field}")
+    # proposal 阶段特殊检查（双指令）
+    proposal = stages["proposal"]
+    if not isinstance(proposal, dict):
+        raise WorkflowValidationError("stages.proposal 必须是对象")
+    for field_name in ("proposer_a_instruction", "proposer_b_instruction"):
+        if field_name not in proposal:
+            raise WorkflowValidationError(f"stages.proposal 缺少必填字段：{field_name}")
 
-    # critique / revise / synthesis 检查 instruction 字段
-    for stage_key in ("critique", "revise", "synthesis"):
+    # review / draft / debate / rewrite 检查 instruction 字段
+    for stage_key in ("review", "draft", "debate", "rewrite"):
         stage_data = stages[stage_key]
         if not isinstance(stage_data, dict):
             raise WorkflowValidationError(f"stages.{stage_key} 必须是对象")
@@ -174,11 +185,12 @@ def _validate_raw(data: dict) -> None:
 
     # 模板变量白名单校验：扫描所有指令模板中的 {var}
     all_templates = [
-        ("stages.drafting.proposer_instruction", drafting["proposer_instruction"]),
-        ("stages.drafting.writer_instruction", drafting["writer_instruction"]),
-        ("stages.critique.instruction", stages["critique"]["instruction"]),
-        ("stages.revise.instruction", stages["revise"]["instruction"]),
-        ("stages.synthesis.instruction", stages["synthesis"]["instruction"]),
+        ("stages.proposal.proposer_a_instruction", proposal["proposer_a_instruction"]),
+        ("stages.proposal.proposer_b_instruction", proposal["proposer_b_instruction"]),
+        ("stages.review.instruction", stages["review"]["instruction"]),
+        ("stages.draft.instruction", stages["draft"]["instruction"]),
+        ("stages.debate.instruction", stages["debate"]["instruction"]),
+        ("stages.rewrite.instruction", stages["rewrite"]["instruction"]),
     ]
     for location, template in all_templates:
         if not isinstance(template, str):
@@ -193,6 +205,15 @@ def _validate_raw(data: dict) -> None:
 
 
 # ---------- 解析 ----------
+
+
+def _parse_role(role_data: dict) -> RoleConfig:
+    """从 dict 解析单个角色配置。"""
+    return RoleConfig(
+        system_prompt=role_data["system_prompt"],
+        temperature=role_data.get("temperature", 0.7),
+        max_tokens=role_data.get("max_tokens", 4096),
+    )
 
 
 def parse_workflow(data: dict) -> WorkflowDefinition:
@@ -220,37 +241,30 @@ def parse_workflow(data: dict) -> WorkflowDefinition:
 
     roles_data = data["roles"]
     roles = RolesConfig(
-        proposer=RoleConfig(
-            system_prompt=roles_data["proposer"]["system_prompt"],
-            temperature=roles_data["proposer"].get("temperature", 0.7),
-            max_tokens=roles_data["proposer"].get("max_tokens", 4096),
-        ),
-        critic=RoleConfig(
-            system_prompt=roles_data["critic"]["system_prompt"],
-            temperature=roles_data["critic"].get("temperature", 0.7),
-            max_tokens=roles_data["critic"].get("max_tokens", 4096),
-        ),
-        writer=RoleConfig(
-            system_prompt=roles_data["writer"]["system_prompt"],
-            temperature=roles_data["writer"].get("temperature", 0.7),
-            max_tokens=roles_data["writer"].get("max_tokens", 4096),
-        ),
+        proposer_a=_parse_role(roles_data["proposer_a"]),
+        proposer_b=_parse_role(roles_data["proposer_b"]),
+        critic_a=_parse_role(roles_data["critic_a"]),
+        critic_b=_parse_role(roles_data["critic_b"]),
+        writer=_parse_role(roles_data["writer"]),
     )
 
     stages_data = data["stages"]
     stages = StagesConfig(
-        drafting=DraftingStage(
-            proposer_instruction=stages_data["drafting"]["proposer_instruction"],
-            writer_instruction=stages_data["drafting"]["writer_instruction"],
+        proposal=ProposalStage(
+            proposer_a_instruction=stages_data["proposal"]["proposer_a_instruction"],
+            proposer_b_instruction=stages_data["proposal"]["proposer_b_instruction"],
         ),
-        critique=SingleInstructionStage(
-            instruction=stages_data["critique"]["instruction"],
+        review=SingleInstructionStage(
+            instruction=stages_data["review"]["instruction"],
         ),
-        revise=SingleInstructionStage(
-            instruction=stages_data["revise"]["instruction"],
+        draft=SingleInstructionStage(
+            instruction=stages_data["draft"]["instruction"],
         ),
-        synthesis=SingleInstructionStage(
-            instruction=stages_data["synthesis"]["instruction"],
+        debate=SingleInstructionStage(
+            instruction=stages_data["debate"]["instruction"],
+        ),
+        rewrite=SingleInstructionStage(
+            instruction=stages_data["rewrite"]["instruction"],
         ),
     )
 

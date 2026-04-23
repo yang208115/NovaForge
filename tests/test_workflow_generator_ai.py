@@ -22,23 +22,33 @@ from novaforge.utils.workflow_generator import (
 
 
 def _make_valid_workflow_data() -> dict:
-    """创建一份有效的工作流 dict。"""
+    """创建一份有效的工作流 dict（v2.0 格式）。"""
     return {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "metadata": {
             "id": "ai-test-workflow",
             "name": "AI 生成测试工作流",
             "description": "用于测试 AI 生成的工作流",
-            "version": "1.0.0",
+            "version": "2.0.0",
         },
         "roles": {
-            "proposer": {
-                "system_prompt": "你是提案者。",
+            "proposer_a": {
+                "system_prompt": "你是提案者 A。",
                 "temperature": 0.8,
                 "max_tokens": 4096,
             },
-            "critic": {
-                "system_prompt": "你是审查者。",
+            "proposer_b": {
+                "system_prompt": "你是提案者 B。",
+                "temperature": 0.7,
+                "max_tokens": 4096,
+            },
+            "critic_a": {
+                "system_prompt": "你是审查者 A。",
+                "temperature": 0.5,
+                "max_tokens": 4096,
+            },
+            "critic_b": {
+                "system_prompt": "你是审查者 B。",
                 "temperature": 0.5,
                 "max_tokens": 4096,
             },
@@ -49,18 +59,21 @@ def _make_valid_workflow_data() -> dict:
             },
         },
         "stages": {
-            "drafting": {
-                "proposer_instruction": "请为{topic}撰写{doc_type}提案。",
-                "writer_instruction": "请撰写{doc_type}初稿。",
+            "proposal": {
+                "proposer_a_instruction": "请为{topic}撰写{doc_type}提案（视角 A）。",
+                "proposer_b_instruction": "请为{topic}撰写{doc_type}提案（视角 B）。",
             },
-            "critique": {
-                "instruction": "请审查{doc_type}草稿。",
+            "review": {
+                "instruction": "请审查提案。{proposal_a} {proposal_b}",
             },
-            "revise": {
-                "instruction": "审查意见：{latest_critique}\n请修改{doc_type}。",
+            "draft": {
+                "instruction": "请综合撰写{doc_type}初稿。{latest_reviews}",
             },
-            "synthesis": {
-                "instruction": "请输出最终{doc_type}。",
+            "debate": {
+                "instruction": "请对{doc_type}草稿辩论。",
+            },
+            "rewrite": {
+                "instruction": "辩论意见：{latest_debate}\n请修改{doc_type}。",
             },
         },
     }
@@ -253,7 +266,7 @@ class TestValidateAiOutput:
 
         data = _make_valid_workflow_data()
         # 添加非法模板变量
-        data["stages"]["drafting"]["proposer_instruction"] = "请为{invalid_var}撰写提案"
+        data["stages"]["proposal"]["proposer_a_instruction"] = "请为{invalid_var}撰写提案"
         json_str = json.dumps(data)
         error = generator._validate_ai_output(json_str)
 

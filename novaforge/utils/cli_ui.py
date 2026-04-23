@@ -62,11 +62,11 @@ class CliUI:
         )
         self.console.print()
 
-    def get_user_input(self) -> tuple[str, str, int]:
+    def get_user_input(self) -> tuple[str, str, int, int, int]:
         """交互式收集用户输入。
 
         Returns:
-            (主题, 文档类型, 辩论轮次) 三元组。
+            (主题, 文档类型, 辩论轮次, 审查轮次, 辩论轮次) 五元组。
         """
         self.console.print(Rule("配置辩论参数", style=COLOR_SYSTEM))
         self.console.print()
@@ -95,23 +95,43 @@ class CliUI:
         )
         doc_type = self.doc_types[choice - 1]
 
-        # 收集辩论轮次
+        # 收集辩论轮次（DEBATE→REWRITE 循环次数）
         self.console.print()
         max_rounds = IntPrompt.ask(
-            "[bold yellow]辩论轮次（1-5）[/]",
+            "[bold yellow]辩论轮次（1-5，DEBATE→REWRITE 循环次数）[/]",
             default=2,
             console=self.console,
         )
         max_rounds = max(1, min(5, max_rounds))
 
-        return topic, doc_type, max_rounds
+        # 收集审查轮次（REVIEW 阶段 ABAB 循环次数）
+        self.console.print()
+        review_rounds = IntPrompt.ask(
+            "[bold yellow]交叉审查轮次（1-3）[/]",
+            default=2,
+            console=self.console,
+        )
+        review_rounds = max(1, min(3, review_rounds))
+
+        # 收集辩论轮次（DEBATE 阶段 ABAB 循环次数）
+        self.console.print()
+        debate_rounds = IntPrompt.ask(
+            "[bold yellow]交叉辩论轮次（1-3）[/]",
+            default=2,
+            console=self.console,
+        )
+        debate_rounds = max(1, min(3, debate_rounds))
+
+        return topic, doc_type, max_rounds, review_rounds, debate_rounds
 
     def show_config_summary(self, blackboard: Blackboard) -> None:
         """显示配置摘要面板。"""
         content = (
             f"[bold]主题：[/] {blackboard.topic}\n"
             f"[bold]文档类型：[/] {blackboard.doc_type}\n"
-            f"[bold]辩论轮次：[/] {blackboard.max_rounds}"
+            f"[bold]辩论轮次：[/] {blackboard.max_rounds}\n"
+            f"[bold]交叉审查轮次：[/] {blackboard.review_rounds}\n"
+            f"[bold]交叉辩论轮次：[/] {blackboard.debate_rounds}"
         )
         panel = Panel(
             content,
